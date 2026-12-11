@@ -832,10 +832,9 @@ class AppState: ObservableObject {
 
             // 7. Clear Google Workspace MCP auth
             let homeDir2 = FileManager.default.homeDirectoryForCurrentUser.path
-            let workspaceMcpAuthDir = "\(homeDir2)/google_workspace_mcp/auth"
             let workspaceMcpClientSecret = "\(homeDir2)/google_workspace_mcp/client_secret.json"
             let oldWorkspaceConfigDir = "\(homeDir2)/.config/gws"
-            for path in [workspaceMcpAuthDir, workspaceMcpClientSecret, oldWorkspaceConfigDir] {
+            for path in [workspaceMcpClientSecret, oldWorkspaceConfigDir] {
                 if FileManager.default.fileExists(atPath: path) {
                     try? FileManager.default.removeItem(atPath: path)
                     log("Removed: \(path)")
