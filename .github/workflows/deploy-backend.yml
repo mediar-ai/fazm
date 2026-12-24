@@ -30,8 +30,5 @@ jobs:
           service: fazm-backend
           region: us-east5
           source: Backend/
-          # min-instances=2 keeps two instances warm so bursts (Sparkle 24h-aligned
-          # appcast checks, /v1/keys ensureKeys storms after launch) never hit a cold
-          # start. memory=512Mi gives headroom for the appcast in-memory cache and
-          # concurrent TLS sessions to GitHub/Firestore.
-          flags: '--min-instances=2 --memory=512Mi'
+          # Let the backend scale to zero between requests.
+          flags: '--min-instances=0 --memory=512Mi'
