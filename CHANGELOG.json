@@ -1,8 +1,13 @@
 {
-  "unreleased": [
-    "Fixed a bug that blocked Gemini after guests signed in with a verified email address. When you switch accounts, new Gemini requests count toward the monthly limit of the account you switch to"
-  ],
+  "unreleased": [],
   "releases": [
+    {
+      "version": "2.9.93",
+      "date": "2026-12-25",
+      "changes": [
+        "Fixed a bug that blocked Gemini after guests signed in with a verified email address. When you switch accounts, new Gemini requests count toward the monthly limit of the account you switch to"
+      ]
+    },
     {
       "version": "2.9.92",
       "date": "2026-11-16",
