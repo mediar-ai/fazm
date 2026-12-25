@@ -80,6 +80,14 @@ class AuthService: NSObject {
 
     // MARK: - Published Properties
 
+    // Changes even when a guest links an account while keeping the Firebase UID.
+    private(set) var sessionID = UUID()
+
+    private func invalidateSessionKeys() {
+        sessionID = UUID()
+        KeyService.shared.invalidate()
+    }
+
     private(set) var idToken: String?
     private(set) var refreshToken: String?
     private(set) var tokenExpiry: Date?
@@ -914,6 +922,7 @@ class AuthService: NSObject {
             throw AuthError.invalidResponse
         }
 
+        invalidateSessionKeys()
         self.idToken = idToken
         self.refreshToken = refreshToken
         self.userId = localId
@@ -1021,7 +1030,11 @@ class AuthService: NSObject {
         let body = "grant_type=refresh_token&refresh_token=\(currentRefreshToken)"
         request.httpBody = body.data(using: .utf8)
 
+        let session = sessionID
         let (data, response) = try await URLSession.shared.data(for: request)
+        // A late refresh must never overwrite or sign out a newer login.
+        guard sessionID == session else { throw AuthError.notSignedIn }
+        guard refreshToken == currentRefreshToken else { return }
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -1142,6 +1155,7 @@ class AuthService: NSObject {
     /// refresh token simply aged out must never be demoted to "unpaid" or lose
     /// their local data just to re-enter a password.
     func markNeedsReauth() {
+        invalidateSessionKeys()
         log("AuthService: marking session as needs-reauth (soft, local state preserved)")
 
         // Stop the refresh timer — the refresh token is dead, retrying loops.
@@ -1177,6 +1191,7 @@ class AuthService: NSObject {
     // MARK: - Sign Out
 
     func signOut() {
+        invalidateSessionKeys()
         log("AuthService: Signing out")
 
         // Stop the refresh timer so we don't keep ticking after sign-out

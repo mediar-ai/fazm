@@ -1713,33 +1713,21 @@ class ChatProvider: ObservableObject {
             }
         }
 
+        // A tool can use Gemini even on a Claude or Codex turn. Refresh
+        // before reusing any bridge, including after a same-UID guest upgrade.
+        await KeyService.shared.ensureKeys()
+        if acpBridgeStarted, await acpBridge.retireIfCredentialsChanged() {
+            log("ChatProvider: refreshing bridge after account or Gemini credential change")
+            acpBridge = createBridge()
+            acpBridgeStarted = false
+        }
+
         // Even if bridge is running, check if it started in the wrong mode.
         // This happens when keys weren't available at first launch (cold start timeout,
         // missing env vars) and the bridge fell back to personalOAuth.
         if acpBridgeStarted && bridgeMode == "builtin" && acpBridge.mode.isPersonalOAuth {
-            await KeyService.shared.ensureKeys()
             if let key = KeyService.shared.anthropicAPIKey, !key.isEmpty {
                 log("ChatProvider: API key now available — restarting bridge in bundledKey mode (was personalOAuth fallback)")
-                await acpBridge.stop()
-                acpBridge = createBridge()
-                acpBridgeStarted = false
-            }
-        }
-
-        // Same recovery, for Gemini. `makeBridgeEnvironment` reads
-        // `KeyService.geminiAPIKey` synchronously, and warmup fires so early in
-        // startup that it races the backend key fetch (which itself fails open —
-        // `_doFetch` bails immediately when auth hasn't restored yet). A bridge
-        // that loses that race starts with no GEMINI_API_KEY and every Gemini
-        // query fails auth for the life of the process, with no way back short
-        // of a lucky relaunch. Unlike the Claude arm above this is mode-agnostic:
-        // the Gemini key is forwarded in both builtin and personal mode.
-        if acpBridgeStarted,
-           Self.isGeminiModelId(ShortcutSettings.shared.selectedModel),
-           !(await acpBridge.spawnedWithGeminiKey) {
-            await KeyService.shared.ensureKeys()
-            if let key = KeyService.shared.geminiAPIKey, !key.isEmpty {
-                log("ChatProvider: Gemini key now available — restarting bridge (was spawned without GEMINI_API_KEY)")
                 await acpBridge.stop()
                 acpBridge = createBridge()
                 acpBridgeStarted = false
@@ -1757,9 +1745,6 @@ class ChatProvider: ObservableObject {
         AnalyticsManager.shared.bridgeWarmupStarted(bridgeMode: bridgeMode)
         // Drive the "Preparing your assistant…" UI; cleared in the warmup-complete handler.
         isBridgeWarmingUp = true
-
-        // Ensure API keys are fetched before checking availability
-        await KeyService.shared.ensureKeys()
 
         do {
             try await acpBridge.start()
@@ -2568,7 +2553,7 @@ class ChatProvider: ObservableObject {
     /// `gemini-query.ts`. Gemini queries use the bundled `GEMINI_API_KEY` and
     /// don't draw down the $10 Anthropic-key cap, so they're treated as a free
     /// fallback in the cap-exhausted UX.
-    static func isGeminiModelId(_ modelId: String) -> Bool {
+    nonisolated static func isGeminiModelId(_ modelId: String) -> Bool {
         let lower = modelId.lowercased()
         return lower.hasPrefix("gemini-") || lower.hasPrefix("auto-gemini-")
     }
@@ -4427,6 +4412,7 @@ class ChatProvider: ObservableObject {
             SentrySDK.addBreadcrumb(breadcrumb)
             return
         }
+        let authSession = AuthService.shared.sessionID
         sendingSessionKeys.insert(effectiveKey)
         isSending = true
 
@@ -4615,12 +4601,16 @@ class ChatProvider: ObservableObject {
         }
 
         // Ensure bridge is running
-        guard await ensureBridgeStarted() else {
+        guard await ensureBridgeStarted(), authSession == AuthService.shared.sessionID else {
             errorMessage = "AI not available"
             sendingSessionKeys.remove(effectiveKey)
             isSending = !sendingSessionKeys.isEmpty
             return
         }
+
+        // Pin this send to the validated bridge across the paywall and DB
+        // awaits below. A later account switch must not reroute its prompt.
+        let requestBridge = acpBridge
 
         // Pre-query paywall: hard gate. If no active subscription, block immediately.
         // Fires regardless of onboarding state — onboarding chat must also pass the gate.
@@ -4959,7 +4949,10 @@ class ChatProvider: ObservableObject {
                 ?? NSHomeDirectory()
             let effectiveCwd: String? = resolvedCwd
             log("Chat query started (session=\(sessionKey ?? "main"), mode=\(bridgeMode), model=\(model ?? modelOverride ?? "default"), cwd=\(effectiveCwd ?? "nil"))")
-            let queryResult = try await acpBridge.query(
+            guard authSession == AuthService.shared.sessionID else {
+                throw BridgeError.agentError("Fazm account access changed. Please try again.")
+            }
+            let queryResult = try await requestBridge.query(
                 prompt: trimmedText,
                 systemPrompt: systemPrompt,
                 sessionKey: isOnboarding ? "onboarding" : (sessionKey ?? "main"),

@@ -329,13 +329,24 @@ actor ACPBridge {
 
   let mode: BridgeMode
 
-  /// Whether the running bridge process was spawned with `GEMINI_API_KEY` in its
-  /// environment. `makeBridgeEnvironment` reads `KeyService.geminiAPIKey`
-  /// synchronously, so a bridge that wins the race against the backend key fetch
-  /// starts keyless and every Gemini query then fails auth for the life of that
-  /// process. ChatProvider checks this before serving a Gemini query and restarts
-  /// the bridge once the key has landed.
-  private(set) var spawnedWithGeminiKey: Bool = false
+  // The bridge and its tools inherit an immutable credential at launch.
+  private var geminiGeneration: UInt64?
+  private var missingGeminiToken = false
+  private var activeQueries = 0
+  private var retiring = false
+
+  private var credentialsAreCurrent: Bool {
+    !retiring && geminiGeneration == KeyService.shared.geminiCredentialGeneration
+  }
+
+  /// Let other windows finish existing turns, but never dispatch a new turn
+  /// with the previous account's token or a token that was just refreshed.
+  func retireIfCredentialsChanged() -> Bool {
+    guard !credentialsAreCurrent else { return false }
+    retiring = true
+    if activeQueries == 0 { stop() }
+    return true
+  }
 
   /// Persistent auth handler called whenever auth_required arrives (even outside query)
   var onAuthRequiredGlobal: AuthRequiredHandler?
@@ -662,11 +673,14 @@ actor ACPBridge {
     // routine scheduler (RoutineScheduler) can spawn cron-runner.mjs — which spawns
     // its own headless bridge — with byte-identical auth/MCP env. A var added there
     // for interactive chat is then automatically inherited by routines.
-    let bridgeEnv = await Self.makeBridgeEnvironment(mode: mode, nodePath: nodePath, interactive: true)
-    spawnedWithGeminiKey = !(bridgeEnv["GEMINI_API_KEY"] ?? "").isEmpty
-    if bridgeEnv["FAZM_GEMINI_ENABLED"] == "true" && !spawnedWithGeminiKey {
-      log("ACPBridge: WARNING starting bridge WITHOUT GEMINI_API_KEY — Gemini queries will fail auth until keys land and the bridge restarts")
+    let gemini = KeyService.shared.geminiCredential
+    let bridgeEnv = await Self.makeBridgeEnvironment(
+      mode: mode, nodePath: nodePath, interactive: true, gemini: gemini)
+    guard gemini.generation == KeyService.shared.geminiCredentialGeneration else {
+      throw BridgeError.agentError("Fazm account access changed. Please try again.")
     }
+    geminiGeneration = gemini.generation
+    missingGeminiToken = bridgeEnv["FAZM_GEMINI_ENABLED"] == "true" && bridgeEnv["GEMINI_API_KEY"] == nil
     proc.environment = bridgeEnv
 
     let stdin = Pipe()
@@ -1048,7 +1062,7 @@ actor ACPBridge {
   }
 
   func warmupSession(cwd: String? = nil, sessions: [WarmupSessionConfig]) {
-    guard isRunning else { return }
+    guard isRunning, credentialsAreCurrent else { return }
     var dict: [String: Any] = ["type": "warmup"]
     if let cwd = cwd { dict["cwd"] = cwd }
     dict["sessions"] = sessions.map { s -> [String: Any] in
@@ -1166,6 +1180,15 @@ actor ACPBridge {
         pendingMessages.removeAll()
       }
     }
+    // Recheck at dispatch, after setup and any user sign-in changes. This
+    // also covers onboarding bridges created outside ChatProvider.
+    guard credentialsAreCurrent else {
+      throw BridgeError.agentError("Fazm account access changed. Please try again.")
+    }
+    if missingGeminiToken, let model, ChatProvider.isGeminiModelId(model) {
+      throw BridgeError.agentError("Sign in to Fazm with a verified email to use Gemini.")
+    }
+    activeQueries += 1
     sendLine(jsonString)
 
     // Clean up per-session state when this query returns (success or error).
@@ -1176,6 +1199,8 @@ actor ACPBridge {
     // and clear the alias so the freshly re-warmed old-key session starts
     // with no stale state.
     defer {
+      activeQueries -= 1
+      if retiring && activeQueries == 0 { stop() }
       if let sk = sessionKey {
         let aliasedKey = sessionKeyAliases[sk]
         let cleanupKey = aliasedKey ?? sk
@@ -1571,7 +1596,7 @@ actor ACPBridge {
   /// `FAZM_GEMINI_ENABLED` is off the bridge replies with `disabled=true` and
   /// no models; the picker simply hides the Gemini half in that case.
   func sendGeminiProbe() {
-    guard isRunning else { return }
+    guard isRunning, credentialsAreCurrent else { return }
     sendLine("{\"type\":\"gemini_init_probe\"}")
   }
 
@@ -2501,7 +2526,10 @@ actor ACPBridge {
   /// answer approval prompts) from headless spawns (false — RoutineScheduler →
   /// cron-runner.mjs). Only the interactive bridge ever gets FAZM_APPROVAL_MODE;
   /// a headless bridge parked on a permission_request would hang forever.
-  static func makeBridgeEnvironment(mode: BridgeMode, nodePath: String, interactive: Bool) async -> [String: String] {
+  static func makeBridgeEnvironment(
+    mode: BridgeMode, nodePath: String, interactive: Bool,
+    gemini: (key: String?, baseURL: String, usesProxy: Bool, generation: UInt64)? = nil
+  ) async -> [String: String] {
     var env = ProcessInfo.processInfo.environment
     env["NODE_NO_WARNINGS"] = "1"
     switch mode {
@@ -2578,23 +2606,6 @@ actor ACPBridge {
     let selectedModel = defaults.string(forKey: "shortcut_selectedModel") ?? ""
     if !selectedModel.isEmpty {
       env["FAZM_SELECTED_MODEL"] = selectedModel
-    }
-
-    // Forward the runtime Gemini API key (fetched from the backend into
-    // KeyService memory) to the bridge env when Gemini is enabled. The bridge
-    // passes GEMINI_API_KEY through to the assrt subprocess, where assrt-mcp's
-    // credential resolver uses it as the last-resort fallback provider (after
-    // Claude OAuth and ANTHROPIC_API_KEY). Without this, assrt could only fall
-    // back to Gemini if the user manually exported GEMINI_API_KEY in their env.
-    // Only forwarded when FAZM_GEMINI_ENABLED is on, matching the rest of the
-    // Gemini gating, and only when we actually hold a key.
-    if env["FAZM_GEMINI_ENABLED"] == "true", let geminiKey = KeyService.shared.geminiAPIKey, !geminiKey.isEmpty {
-      env["GEMINI_API_KEY"] = geminiKey
-      // With a proxy token, gemini-cli (and assrt's @google/genai) must talk
-      // to the Fazm backend proxy: the token is not a Google API key.
-      if KeyService.shared.geminiUsesProxy {
-        env["GOOGLE_GEMINI_BASE_URL"] = KeyService.shared.geminiBaseURL
-      }
     }
 
     // Playwright MCP extension mode — only meaningful when browserMode == "extension"
@@ -2703,6 +2714,20 @@ actor ACPBridge {
         log("ACPBridge: Composio toolkits enabled: \(toolkitsCSV)")
       } else {
         log("ACPBridge: Composio toolkit(s) enabled but no auth token available; skipping")
+      }
+    }
+
+    if env["FAZM_GEMINI_ENABLED"] == "true" {
+      // A missing proxy token must not select a raw development credential
+      // or direct Vertex auth in gemini-cli or its tools.
+      for name in ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"] {
+        env.removeValue(forKey: name)
+      }
+      if !interactive { await KeyService.shared.ensureKeys() }
+      let credential = gemini ?? KeyService.shared.geminiCredential
+      if credential.usesProxy, let key = credential.key, !key.isEmpty, !credential.baseURL.isEmpty {
+        env["GEMINI_API_KEY"] = key
+        env["GOOGLE_GEMINI_BASE_URL"] = credential.baseURL
       }
     }
 

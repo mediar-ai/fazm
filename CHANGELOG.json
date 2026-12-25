@@ -1,5 +1,7 @@
 {
-  "unreleased": [],
+  "unreleased": [
+    "Fixed a bug that blocked Gemini after guests signed in with a verified email address. When you switch accounts, new Gemini requests count toward the monthly limit of the account you switch to"
+  ],
   "releases": [
     {
       "version": "2.9.92",

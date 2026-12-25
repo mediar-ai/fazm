@@ -1,29 +1,35 @@
 import Foundation
 import IOKit
 
-/// Fetches and caches API keys from the backend for authenticated users.
-/// Keys are held in memory only — fetched fresh each app launch.
+/// Auth transitions and network updates run on the main actor. A bridge can
+/// synchronously read one coherent credential snapshot from its own actor.
 final class KeyService {
     static let shared = KeyService()
 
-    private(set) var anthropicAPIKey: String?
-    private(set) var deepgramAPIKey: String?
-    /// Credential for Gemini calls. When `geminiUsesProxy` is true this is a
-    /// per-user Fazm proxy token, not a Google API key, and is only valid
-    /// against `geminiBaseURL`. Use the two together, never one alone.
-    private(set) var geminiAPIKey: String?
-    /// True when the backend issued a proxy token. The real Gemini key then
-    /// never reaches this machine (it was stolen from /v1/keys twice in
-    /// November 2026, which is why the proxy exists).
-    private(set) var geminiUsesProxy = false
-    /// Base URL (no trailing slash) for Gemini REST calls made with
-    /// `geminiAPIKey`: the backend proxy when a proxy token was issued,
-    /// Google directly for the legacy raw key.
-    var geminiBaseURL: String {
-        geminiUsesProxy ? "\(backendUrl)/v1/gemini" : "https://generativelanguage.googleapis.com"
+    private struct Keys {
+        var anthropic: String?
+        var deepgram: String?
+        var elevenlabs: String?
+        var gemini: String?
+        var generation: UInt64 = 0
     }
-    private(set) var elevenlabsAPIKey: String?
-    private var hasFetched = false
+
+    private let lock = NSLock()
+    private var keys = Keys()
+    var anthropicAPIKey: String? { lock.withLock { keys.anthropic } }
+    var deepgramAPIKey: String? { lock.withLock { keys.deepgram } }
+    var elevenlabsAPIKey: String? { lock.withLock { keys.elevenlabs } }
+    var geminiAPIKey: String? { lock.withLock { keys.gemini } }
+    var geminiBaseURL: String { "\(backendUrl)/v1/gemini" }
+    var geminiCredentialGeneration: UInt64 { lock.withLock { keys.generation } }
+    var geminiCredential: (key: String?, baseURL: String, usesProxy: Bool, generation: UInt64) {
+        let snapshot = lock.withLock { keys }
+        return (snapshot.gemini, geminiBaseURL, snapshot.gemini != nil, snapshot.generation)
+    }
+
+    @MainActor private var refreshAfter = Date.distantPast
+    @MainActor private var fetchID = UUID()
+    @MainActor private var fetchTask: Task<Void, Never>?
 
     /// Resolve the ElevenLabs API key, waiting for KeyService if needed.
     /// Mirrors `TranscriptionService.resolveDeepgramKey` so callers have the
@@ -41,9 +47,6 @@ final class KeyService {
         )
     }
 
-    /// Task that represents the in-flight fetchKeys() call, so callers can await it.
-    private var fetchTask: Task<Void, Never>?
-
     /// Read dynamically so that KeyService.shared can be initialized before loadEnvironment()
     /// sets FAZM_BACKEND_URL via setenv(). If we cached this in init(), returning users would
     /// get an empty URL because AuthService.configure() triggers the singleton before AppState.init().
@@ -56,92 +59,75 @@ final class KeyService {
         self.deviceId = Self.getDeviceId()
     }
 
-    /// Kick off key fetching. Called fire-and-forget from AuthService; the returned Task
-    /// is stored so that `ensureKeys()` can await it later.
-    func fetchKeys() async {
-        guard !hasFetched else { return }
-
-        // If a fetch is already in flight, just await it
-        if let existing = fetchTask {
-            await existing.value
-            return
-        }
-
-        let task = Task { [self] in
-            await _doFetch()
-        }
-        fetchTask = task
-        await task.value
+    /// Clear the previous account synchronously, before the new session can
+    /// start work. Cancellation alone cannot invalidate a response already queued.
+    @MainActor
+    func invalidate() {
+        cancelFetch()
+        lock.withLock { keys = Keys(generation: keys.generation &+ 1) }
     }
 
-    /// Force a re-fetch of keys from the backend, ignoring the `hasFetched` cache.
-    /// Use this when the bundled Anthropic key fails authentication mid-session
-    /// (e.g. backend rotated or revoked it). Returns true if the new
-    /// anthropic_api_key differs from the previous value, indicating the
-    /// caller should restart the bridge to pick up the new key.
+    @MainActor
+    private func cancelFetch() {
+        fetchID = UUID()
+        fetchTask?.cancel()
+        fetchTask = nil
+        refreshAfter = .distantPast
+    }
+
+    @MainActor
+    private func pendingFetch() -> Task<Void, Never>? {
+        if let fetchTask { return fetchTask }
+        guard AuthService.shared.isSignedIn, !backendUrl.isEmpty, Date() >= refreshAfter else { return nil }
+        let id = UUID()
+        fetchID = id
+        let task = Task { @MainActor [self] in
+            defer { if id == fetchID { fetchTask = nil } }
+            guard id == fetchID else { return }
+            await fetchFromBackend(id: id)
+        }
+        fetchTask = task
+        return task
+    }
+
+    @MainActor
+    func fetchKeys() async {
+        await pendingFetch()?.value
+    }
+
+    @MainActor
     @discardableResult
     func refetchAnthropicKey() async -> Bool {
         let oldKey = anthropicAPIKey
-        let oldSuffix = oldKey.map { String($0.suffix(8)) } ?? "nil"
-        log("KeyService: refetchAnthropicKey() — clearing cache (oldKey ending=\(oldSuffix))")
-        // Clear the cache flag and any in-flight task so _doFetch runs fresh.
-        hasFetched = false
-        fetchTask = nil
-        let task = Task { [self] in await _doFetch() }
-        fetchTask = task
-        await task.value
-        let newKey = anthropicAPIKey
-        let changed = (newKey ?? "") != (oldKey ?? "")
-        let newSuffix = newKey.map { String($0.suffix(8)) } ?? "nil"
-        log("KeyService: refetchAnthropicKey() done (newKey ending=\(newSuffix), changed=\(changed))")
-        return changed
+        cancelFetch()
+        await fetchKeys()
+        return anthropicAPIKey != oldKey
     }
 
-    /// Wait for keys to be available (up to `timeout` seconds).
-    /// Call this before using `deepgramAPIKey` or `anthropicAPIKey`.
+    @MainActor
     func ensureKeys(timeout: TimeInterval = 10) async {
-        if hasFetched { return }
-
-        // Await the in-flight fetch, or start one if none exists
-        if let task = fetchTask {
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await task.value }
-                group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
-                // Return as soon as either completes
-                await group.next()
-                group.cancelAll()
-            }
-        } else {
-            // No fetch in flight — kick one off and await it with timeout
-            let task = Task { [self] in await _doFetch() }
-            fetchTask = task
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await task.value }
-                group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
-                await group.next()
-                group.cancelAll()
-            }
-        }
-
-        if !hasFetched {
-            log("KeyService: ensureKeys timed out after \(timeout)s")
+        guard let task = pendingFetch() else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.value }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
+            await group.next()
+            group.cancelAll()
         }
     }
 
-    private func _doFetch() async {
-        guard !hasFetched else { return }
-        guard !backendUrl.isEmpty else {
-            log("KeyService: missing FAZM_BACKEND_URL, skipping key fetch")
-            // Clear fetchTask so the next ensureKeys() retries (env may be loaded by then)
-            fetchTask = nil
-            return
+    // Expiry here is only a refresh hint. The server verifies signatures,
+    // identity and available allowance on every generation.
+    static func nextRefresh(for token: String?, now: Date) -> Date {
+        guard let token, !token.isEmpty else { return now.addingTimeInterval(900) }
+        let fields = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 4, fields[0] == "fzg2", let expiry = Int64(fields[2]) else {
+            return now.addingTimeInterval(3600)
         }
-        guard await AuthService.shared.isSignedIn else {
-            log("KeyService: user not signed in, skipping key fetch")
-            fetchTask = nil
-            return
-        }
+        return Date(timeIntervalSince1970: TimeInterval(expiry) - 300)
+    }
 
+    @MainActor
+    private func fetchFromBackend(id: UUID) async {
         // Try up to 2 times: first with current token, then with a force-refreshed token
         for attempt in 1...2 {
             do {
@@ -149,8 +135,9 @@ final class KeyService {
                 if forceRefresh {
                     log("KeyService: retrying with force-refreshed token")
                 }
-                let token = try await AuthService.shared.getIdToken(forceRefresh: forceRefresh)
-                let authHeader = "Bearer \(token)"
+                let idToken = try await AuthService.shared.getIdToken(forceRefresh: forceRefresh)
+                guard id == fetchID else { return }
+                let authHeader = "Bearer \(idToken)"
                 let url = URL(string: "\(backendUrl)/v1/keys")!
                 var request = URLRequest(url: url)
                 request.httpMethod = "POST"
@@ -160,6 +147,7 @@ final class KeyService {
 
                 let (data, response) = try await URLSession.shared.data(for: request)
 
+                guard id == fetchID else { return }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
 
                 if (status == 401 || status == 403) && attempt < 2 {
@@ -168,52 +156,38 @@ final class KeyService {
                 }
 
                 guard status == 200 else {
-                    let body = String(data: data, encoding: .utf8) ?? ""
-                    log("KeyService: fetch failed with status \(status): \(body)")
-                    // Don't set hasFetched — allow future retries for transient failures
-                    // (cold start timeouts, expired tokens, server errors)
-                    fetchTask = nil
+                    log("KeyService: fetch failed with status \(status)")
                     return
                 }
 
                 struct KeysResponse: Decodable {
                     let anthropic_api_key: String
                     let deepgram_api_key: String
-                    let gemini_api_key: String?
                     let elevenlabs_api_key: String?
                     let gemini_proxy_token: String?
                 }
 
-                let keys = try JSONDecoder().decode(KeysResponse.self, from: data)
-                if !keys.anthropic_api_key.isEmpty {
-                    anthropicAPIKey = keys.anthropic_api_key
+                let responseKeys = try JSONDecoder().decode(KeysResponse.self, from: data)
+                func nonempty(_ value: String?) -> String? {
+                    guard let value, !value.isEmpty else { return nil }
+                    return value
                 }
-                if !keys.deepgram_api_key.isEmpty {
-                    deepgramAPIKey = keys.deepgram_api_key
+                // A missing proxy token revokes access. Never substitute a raw key.
+                let token = nonempty(responseKeys.gemini_proxy_token)
+                lock.withLock {
+                    if keys.gemini != token { keys.generation &+= 1 }
+                    keys.gemini = token
+                    keys.anthropic = nonempty(responseKeys.anthropic_api_key)
+                    keys.deepgram = nonempty(responseKeys.deepgram_api_key)
+                    keys.elevenlabs = nonempty(responseKeys.elevenlabs_api_key)
                 }
-                if let proxyToken = keys.gemini_proxy_token, !proxyToken.isEmpty {
-                    // Prefer the proxy: the raw key (still sent for older app
-                    // versions) is ignored so it is never used from here.
-                    geminiAPIKey = proxyToken
-                    geminiUsesProxy = true
-                } else if let gemini = keys.gemini_api_key, !gemini.isEmpty {
-                    geminiAPIKey = gemini
-                    geminiUsesProxy = false
-                }
-                if let elevenlabs = keys.elevenlabs_api_key, !elevenlabs.isEmpty {
-                    elevenlabsAPIKey = elevenlabs
-                }
-                hasFetched = true
-                log("KeyService: fetched keys (anthropic=\(anthropicAPIKey != nil), deepgram=\(deepgramAPIKey != nil), gemini=\(geminiAPIKey != nil), geminiProxy=\(geminiUsesProxy), elevenlabs=\(elevenlabsAPIKey != nil))")
+                refreshAfter = Self.nextRefresh(for: token, now: Date())
+                log("KeyService: fetched keys (geminiProxy=\(token != nil))")
                 return
             } catch {
-                if attempt < 2 {
-                    log("KeyService: fetch error (attempt \(attempt)): \(error.localizedDescription), retrying...")
-                    continue
-                }
-                log("KeyService: fetch error: \(error.localizedDescription)")
-                // Don't set hasFetched — allow future retries
-                fetchTask = nil
+                guard id == fetchID, !Task.isCancelled else { return }
+                if attempt < 2 { continue }
+                log("KeyService: could not fetch credentials")
             }
         }
     }

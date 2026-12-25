@@ -63,6 +63,7 @@ final class RoutineScheduler {
         ticking = true
         defer { ticking = false }
 
+        let session = AuthService.shared.sessionID
         let due = await CronJobStore.dueJobs()
         guard !due.isEmpty else { return }
 
@@ -92,6 +93,8 @@ final class RoutineScheduler {
         // interactive: false — routines run headless (no UI to answer approval
         // prompts), so the approval gate env var is never injected here.
         var env = await ACPBridge.makeBridgeEnvironment(mode: ACPBridge.currentMode(), nodePath: node, interactive: false)
+        // A different user may have signed in while jobs or keys were loading.
+        guard session == AuthService.shared.sessionID, dbPath == AppDatabase.activeDatabasePath() else { return }
         // Keep routine logs out of users' home dirs: cron-runner honors this and writes
         // routines.log here instead of creating ~/fazm/inbox/skill/logs.
         let logDir = AppPaths.supportRoot.appendingPathComponent("routine-logs", isDirectory: true)
